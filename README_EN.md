@@ -25,6 +25,8 @@ hardware implementation.
 - Utility and configuration pages for EDID, shortcuts, notes, and related tools
 - AI assistant with model selection, conversations, step and tool details, and provider configuration
 - Windows floating-window integration through the `FloatingWindow` project
+- Performance monitoring with selectable CPU/GPU temperature sensors
+- Startup checks for GitHub releases, with user-confirmed download and installer handoff
 
 ## Host And Device Boundary
 
@@ -43,8 +45,8 @@ hardware implementation.
 - `PanelManager/`: the .NET MAUI and BlazorWebView host application
 - `FloatingWindow/`: Windows floating-window companion application using WPF
 - `Installer/`: Windows installer project
-- `skills/panelmanager-opencode/SKILL.md`: local OpenCode project skill
-- `AGENTS.md`: repository-wide instructions for coding agents
+- `skills/panelmanager-opencode/SKILL.md`: on-demand OpenCode build and delivery entry point
+- `AGENTS.md`: shared development instructions for the repository and source workspaces
 - `scripts/build-windows-cli.ps1`: minimal Windows CLI build script
 - `scripts/publish-windows-cli.ps1`: Windows folder publishing script
 - `scripts/package-windows-installer.ps1`: Windows installer packaging script
