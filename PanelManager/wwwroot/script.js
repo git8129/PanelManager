@@ -268,6 +268,10 @@ function handleEvent(message) {
         case 'system:status':
             console.log('[System] 状态:', message.data);
             hostDebugMode = !!message.data?.debug;
+            if (typeof message.data?.version === 'string') {
+                const versionElement = document.getElementById('hostAppVersion');
+                if (versionElement) versionElement.textContent = `版本 v${message.data.version}`;
+            }
             if (!bootNoticeShown && typeof message.data?.bootNotice === 'string' && message.data.bootNotice) {
                 bootNoticeShown = true;
                 showToast(message.data.bootNotice, 3000);
@@ -13329,7 +13333,10 @@ function renderManualUpdateProgress(percent, message, state = 'running') {
     }
     if (fill) fill.style.width = `${value}%`;
     if (text) text.textContent = `${value}%`;
-    if (details) details.textContent = message || '处理中...';
+    if (details) {
+        details.textContent = message || '处理中...';
+        details.title = '';
+    }
 }
 
 function formatManualUpdateUnits(stage, completedUnits, totalUnits) {
@@ -13366,16 +13373,35 @@ function handleManualUpdateProgress(data) {
 function localizeManualUpdateError(error) {
     const raw = String(error || '');
     console.error('[ManualUpdate] 原始错误:', raw);
-    if (/不是 USB0|翻转 Type-C/i.test(raw)) return '当前连接不是 USB0，请翻转 Type-C 插头，等待状态栏显示 USB1.1 后重试';
-    if (/journal.*already completed/i.test(raw)) return '上次烧录记录已完成，请重新开始烧录';
-    if (/another firmware update|recovery lease|already running/i.test(raw)) return '已有固件更新任务正在运行';
-    if (/timeout|timed out|within 45 seconds/i.test(raw)) return '等待设备响应超时，请检查 USB 连接后重试';
-    if (/pmfw|package/i.test(raw)) return 'PMFW 固件包无效或无法读取';
-    if (/sha|hash|allowlist|signature|trusted/i.test(raw)) return '固件或设备加载程序完整性校验失败';
-    if (/flash|sector|crc|verification/i.test(raw)) return '闪存写入或校验失败，请重新进入烧录模式后重试';
-    if (/loader/i.test(raw)) return '设备加载程序启动失败，请重新连接设备后重试';
-    if (/device|wl82|usb|scsi|storage/i.test(raw)) return '未找到可用的下载态设备，请检查 USB 连接后重试';
-    return '固件烧录失败，请检查设备连接和固件包后重试';
+    // 原生调用的包装前缀也含 PMFW，必须只按底层原因分类，不能误判为坏包。
+    const detail = raw.replace(/^.*?失败（ISD 错误 \d+）：\s*/, '');
+    const nativeCode = raw.match(/ISD 错误 (\d+)/)?.[1];
+    const osCode = detail.match(/(?:Win32 错误\s*|os error\s+)(\d+)/i)?.[1];
+    const rules = [
+        [/不是 USB0|翻转 Type-C/i, '连接端口错误，请翻转 Type-C 插头'],
+        [/journal.*already completed/i, '上次烧录已完成，请重新开始'],
+        [/another firmware update|recovery lease|already running|锁定恢复日志/i, '已有烧录任务占用，请稍后重试'],
+        [/cancel|取消/i, '固件烧录已取消'],
+        [/IsdDownload\.dll|\bABI\b|\bDLL\b|entry point|入口点/i, '下载组件异常，请重装当前版本'],
+        [/access.*denied|permission|拒绝访问|访问被拒绝|权限|(?:Win32 错误\s*|os error\s+)5\b/i, '访问被拒绝，请检查文件或设备权限'],
+        [/sharing violation|being used|另一个进程|(?:Win32 错误\s*|os error\s+)(?:32|33)\b/i, '文件或设备被占用，请关闭占用程序'],
+        [/disk.*full|磁盘空间|空间不足|(?:Win32 错误\s*|os error\s+)112\b/i, '磁盘空间不足，请清理后重试'],
+        [/正常模式.*未.*启动|normal.*mode.*timeout/i, '写入后启动未确认，请检查设备'],
+        [/timeout|timed out|within 45 seconds|超时/i, '设备响应超时，请检查 USB 连接'],
+        [/journal|恢复日志|恢复记录/i, '烧录恢复记录读写或匹配失败'],
+        [/读取 PMFW|file not found|找不到指定的文件|找不到指定的路径/i, '固件文件读取失败，请检查路径'],
+        [/signature|trusted|allowlist|key.?id|签名|公钥|验签/i, '固件签名校验失败，请使用官方包'],
+        [/sha|hash|digest|完整性|哈希/i, '固件或加载程序完整性校验失败'],
+        [/^PMFW|invalid.*package|package.*invalid/i, 'PMFW 格式或内容校验失败'],
+        [/设备身份不匹配|device.*mismatch/i, '设备型号或闪存规格不匹配'],
+        [/loader|加载程序/i, '加载程序启动或传输失败'],
+        [/flash|sector|crc|verification|闪存|扇区/i, '闪存擦写或校验失败'],
+        [/device|wl82|usb|scsi|storage|设备/i, '下载态设备访问或通信失败']
+    ];
+    const message = rules.find(([pattern]) => pattern.test(detail))?.[1]
+        || (/^打开并验证 PMFW/.test(raw) ? 'PMFW 固件包打开或校验失败' : '固件烧录失败，请查看详细错误');
+    const code = osCode ? `Win32 ${osCode}` : nativeCode ? `ISD ${nativeCode}` : '';
+    return code ? `${message}（${code}）` : message;
 }
 
 /**
@@ -13394,6 +13420,8 @@ function handleManualUpdateEvent(eventType, data) {
         showToast('固件烧录成功', 3000);
     } else if (data.status === 'error') {
         renderManualUpdateProgress(manualUpdateLastPercent, localizeManualUpdateError(data.error), 'error');
+        const details = document.getElementById('manualUpdateProgressDetails');
+        if (details) details.title = String(data.error || '');
         finishManualUpdateProgress();
         setManualUpdateButtonBusy(false);
         showToast('固件烧录失败', 3000);

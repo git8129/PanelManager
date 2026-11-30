@@ -1808,7 +1808,7 @@ namespace PanelManager.Services
                     usbId = CurrentUsbId,
                     authenticated = _deviceAuthenticated
                 },
-                version = "1.0.0",
+                version = AppReleasePolicy.CurrentVersionText,
                 bootNotice = MessageBridgeText.GetBootNotice(),
 #if DEBUG
                 debug = true
