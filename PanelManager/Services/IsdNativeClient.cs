@@ -9,6 +9,8 @@ internal static class IsdNativeClient
     private const uint AllowDestructive = 1 << 0;
     private const uint EraseEntireFlash = 1 << 1;
     private static readonly NativeProgressCallback ProgressCallback = HandleNativeProgress;
+    private static readonly NativeCompatibilityCallback CompatibilityCallback = HandleNativeCompatibility;
+    private sealed record DownloadCallbacks(IProgress<Progress>? Progress, Func<string, bool, bool> Confirm);
 
     internal enum Stage : uint
     {
@@ -138,6 +140,7 @@ internal static class IsdNativeClient
         bool preserveUserData,
         string journalPath,
         IProgress<Progress>? progress,
+        Func<string, bool, bool> confirmCompatibility,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(package);
@@ -153,7 +156,8 @@ internal static class IsdNativeClient
                 operation,
                 preserveUserData,
                 journalPath,
-                progress),
+                progress,
+                confirmCompatibility),
             CancellationToken.None).ConfigureAwait(false);
     }
 
@@ -163,12 +167,14 @@ internal static class IsdNativeClient
         Operation operation,
         bool preserveUserData,
         string journalPath,
-        IProgress<Progress>? progress)
+        IProgress<Progress>? progress,
+        Func<string, bool, bool> confirmCompatibility)
     {
-        var callbackState = progress is null ? default : GCHandle.Alloc(progress);
         var journalPathUtf8 = Marshal.StringToCoTaskMemUTF8(journalPath);
+        GCHandle callbackState = default;
         try
         {
+            callbackState = GCHandle.Alloc(new DownloadCallbacks(progress, confirmCompatibility));
             var options = new NativeDownloadOptions
             {
                 Size = (uint)Marshal.SizeOf<NativeDownloadOptions>(),
@@ -180,23 +186,25 @@ internal static class IsdNativeClient
                 ProgressCallback = progress is null
                     ? IntPtr.Zero
                     : Marshal.GetFunctionPointerForDelegate(ProgressCallback),
-                ProgressUserData = progress is null
-                    ? IntPtr.Zero
-                    : GCHandle.ToIntPtr(callbackState)
+                ProgressUserData = GCHandle.ToIntPtr(callbackState)
             };
             var result = new NativeDownloadResult
             {
                 Size = (uint)Marshal.SizeOf<NativeDownloadResult>(),
                 Version = AbiVersion
             };
-            ThrowIfError(
-                NativeMethods.Download(
-                    package.Handle,
-                    baseline.Handle,
-                    operation.Handle,
-                    ref options,
-                    ref result),
-                "执行 PMFW 下载");
+            int code;
+            try
+            {
+                code = NativeMethods.DownloadWithConfirmation(package.Handle, baseline.Handle, operation.Handle,
+                    ref options, ref result, CompatibilityCallback);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                // 旧 DLL 仍走严格检查；没有确认入口时不能放行。
+                code = NativeMethods.Download(package.Handle, baseline.Handle, operation.Handle, ref options, ref result);
+            }
+            ThrowIfError(code, "执行 PMFW 下载");
 
             string packageSha256;
             string flashUuid;
@@ -302,7 +310,7 @@ internal static class IsdNativeClient
             {
                 return;
             }
-            var reporter = GCHandle.FromIntPtr(userData).Target as IProgress<Progress>;
+            var reporter = (GCHandle.FromIntPtr(userData).Target as DownloadCallbacks)?.Progress;
             if (reporter is null)
             {
                 return;
@@ -325,8 +333,25 @@ internal static class IsdNativeClient
         }
     }
 
+    private static uint HandleNativeCompatibility(IntPtr message, uint force, IntPtr userData)
+    {
+        try
+        {
+            var callbacks = GCHandle.FromIntPtr(userData).Target as DownloadCallbacks;
+            var detail = Marshal.PtrToStringUTF8(message);
+            return detail is not null && callbacks?.Confirm(detail, force != 0) == true ? 1u : 0u;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void NativeProgressCallback(IntPtr progress, IntPtr userData);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate uint NativeCompatibilityCallback(IntPtr message, uint force, IntPtr userData);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeProgress
@@ -419,6 +444,15 @@ internal static class IsdNativeClient
             ulong operationHandle,
             ref NativeDownloadOptions options,
             ref NativeDownloadResult result);
+
+        [DllImport(Library, EntryPoint = "isd_download_with_confirmation", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int DownloadWithConfirmation(
+            ulong packageHandle,
+            ulong baselineHandle,
+            ulong operationHandle,
+            ref NativeDownloadOptions options,
+            ref NativeDownloadResult result,
+            NativeCompatibilityCallback confirm);
 
         [DllImport(Library, EntryPoint = "isd_handle_release", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern int HandleRelease(ulong handle);

@@ -135,13 +135,15 @@ function sendMessageWithTimeout(module, cmd, data, timeoutMs, callback) {
     };
     if (callback) {
         messageCallbacks.set(message.id, callback);
-        // 超时
-        setTimeout(() => {
-            if (messageCallbacks.has(message.id)) {
-                messageCallbacks.delete(message.id);
-                callback({ code: 5, msg: 'Timeout', localTimeout: true, reqId: message.id }); // ErrorCode.Timeout
-            }
-        }, Math.max(1000, Number(timeoutMs) || 30000));
+        // null 用于由用户关闭的系统对话框；连接关闭时仍会结束回调。
+        if (timeoutMs !== null) {
+            setTimeout(() => {
+                if (messageCallbacks.has(message.id)) {
+                    messageCallbacks.delete(message.id);
+                    callback({ code: 5, msg: 'Timeout', localTimeout: true, reqId: message.id }); // ErrorCode.Timeout
+                }
+            }, Math.max(1000, Number(timeoutMs) || 30000));
+        }
     }
     if (wsConnected && ws && ws.readyState === WebSocket.OPEN) {
         const json = JSON.stringify(message);
@@ -1089,6 +1091,7 @@ function showModal(title, content, onConfirm = null, size = 'md') {
     // 重置按钮状态（有些页面会在 showModal 后再自定义）
     if (confirmBtn) {
         confirmBtn.textContent = '确定';
+        confirmBtn.classList.remove('btn-danger');
         confirmBtn.style.display = '';
         confirmBtn.disabled = false;
     }
@@ -13082,20 +13085,21 @@ function showConfirmDialog(title, message, onConfirm, onCancel) {
  * 浏览选择固件文件
  */
 function browseFirmwareFile() {
-    console.log('[browseFirmwareFile] Calling pickFirmwareFile...');
-    // 使用 system 模块，确保发送到上位机
-    sendMessage('system', 'pickFirmwareFile', {}, (response) => {
-        console.log('[browseFirmwareFile] Response:', response);
-        if (response.code === 0 && response.data) {
-            if (response.data.path) {
-                document.getElementById('manualUpdatePath').value = response.data.path;
-                showToast(`已选择: ${response.data.name}`);
-            } else if (response.data.cancelled) {
-                console.log('[browseFirmwareFile] User cancelled');
-            }
-        } else {
+    const button = document.getElementById('browseFirmwareBtn');
+    if (button.disabled) return;
+    button.disabled = true;
+    sendMessageWithTimeout('system', 'pickFirmwareFile', {}, null, (response) => {
+        button.disabled = false;
+        if (response.code !== 0) {
             console.error('[browseFirmwareFile] Error:', response);
+            if (response.code === 6) {
+                showToast('文件选择窗口已打开');
+                return;
+            }
             showToast('固件文件选择失败');
+        } else if (response.data?.path) {
+            document.getElementById('manualUpdatePath').value = response.data.path;
+            showToast(`已选择: ${response.data.name}`);
         }
     });
 }
@@ -13359,6 +13363,7 @@ function formatManualUpdateUnits(stage, completedUnits, totalUnits) {
 }
 
 function handleManualUpdateProgress(data) {
+    if (pendingManualUpdateCompatibility) return;
     const stage = String(data.stage || '');
     const stageLabel = manualUpdateStageLabels[stage] || '正在处理固件更新';
     const completedUnits = Number(data.completedUnits);
@@ -13404,28 +13409,115 @@ function localizeManualUpdateError(error) {
     return code ? `${message}（${code}）` : message;
 }
 
-/**
- * 处理手动更新事件 (WebSocket事件)
- */
+let pendingManualUpdateCompatibility = null;
+
 function handleManualUpdateEvent(eventType, data) {
     if (eventType !== 'event' || !data) return;
     if (data.status === 'confirm_enter_upgrade') {
         handleManualUpdateConfirmation(data);
         return;
     }
+    if (data.status === 'confirm_device_compatibility') {
+        showManualUpdateCompatibility(data);
+        return;
+    }
     if (data.status === 'success') {
+        pendingManualUpdateCompatibility?.dismiss();
         renderManualUpdateProgress(100, '固件写入、校验和正常态启动均已完成', 'success');
         finishManualUpdateProgress();
         setManualUpdateButtonBusy(false);
         showToast('固件烧录成功', 3000);
     } else if (data.status === 'error') {
+        pendingManualUpdateCompatibility?.dismiss();
         renderManualUpdateProgress(manualUpdateLastPercent, localizeManualUpdateError(data.error), 'error');
         const details = document.getElementById('manualUpdateProgressDetails');
         if (details) details.title = String(data.error || '');
         finishManualUpdateProgress();
         setManualUpdateButtonBusy(false);
-        showToast('固件烧录失败', 3000);
+        const mismatch = /^执行 PMFW 下载失败（ISD 错误 3）：设备身份不匹配[:：]\s*([\s\S]+)$/.exec(data.error || '');
+        if (mismatch) {
+            const detail = createManualUpdateCompatibilityDetails(mismatch[1], '无法确认写入目标或范围，烧录已停止。');
+            showModal('设备校验未通过（ISD 3）', detail);
+            document.getElementById('modalCancel').style.display = 'none';
+        } else if (String(data.error).includes('取消')) {
+            showToast('已取消固件烧录', 3000);
+        } else {
+            showToast('固件烧录失败', 3000);
+        }
     }
+}
+
+function createManualUpdateCompatibilityDetails(message, note) {
+    const detail = document.createElement('div');
+    detail.className = 'ui-stack';
+    for (const line of [...String(message || '').split('\n'), note].filter(Boolean)) {
+        const item = document.createElement('p');
+        item.textContent = line;
+        detail.appendChild(item);
+    }
+    return detail;
+}
+
+function showManualUpdateCompatibility({ requestId, message, delaySeconds = 0 }) {
+    if (!requestId || pendingManualUpdateCompatibility?.requestId === requestId) return;
+    // The next native confirmation can arrive before the response to the previous one.
+    pendingManualUpdateCompatibility?.dismiss();
+    const force = delaySeconds > 0;
+    const detail = createManualUpdateCompatibilityDetails(message,
+        force ? '仅本次尝试，仍按固件包的 16 MiB 布局执行。设备不兼容时可能写入失败、丢失用户数据或无法启动。' : '');
+    renderManualUpdateProgress(manualUpdateLastPercent, '等待确认设备兼容性', 'waiting');
+    const readyAt = performance.now() + delaySeconds * 1000;
+    let timer;
+    showModal('设备校验未通过（ISD 3）', detail, () => {
+        if (force && performance.now() < readyAt) return false;
+        respond(true);
+        return false;
+    });
+    const confirm = document.getElementById('modalConfirm');
+    const dismiss = () => {
+        clearInterval(timer);
+        pendingManualUpdateCompatibility = null;
+        if (document.getElementById('modalBody').contains(detail)) {
+            confirm.classList.remove('btn-danger');
+            closeMainModal();
+        }
+    };
+    const pending = { requestId, dismiss };
+    pendingManualUpdateCompatibility = pending;
+    let responding = false;
+    function respond(ok) {
+        if (responding) return;
+        responding = true;
+        sendMessage('system', 'manualUpdateBootConfirm', { requestId, continue: ok }, reply => {
+            if (pendingManualUpdateCompatibility !== pending) return;
+            if (reply?.code === 6) {
+                responding = false;
+                showToast('请等待倒计时结束');
+                return;
+            }
+            dismiss();
+            if (reply?.code !== 0) showToast('烧录确认失败，请等待任务结束');
+        });
+    }
+    document.getElementById('modalCancel').onclick = () => respond(false);
+    document.getElementById('modalClose').onclick = () => respond(false);
+    if (!force) {
+        confirm.textContent = '忽略并继续';
+        return;
+    }
+    confirm.classList.add('btn-danger');
+    const updateCountdown = () => {
+        if (!document.getElementById('modalBody').contains(detail)) {
+            clearInterval(timer);
+            return;
+        }
+        const remaining = Math.max(0, Math.ceil((readyAt - performance.now()) / 1000));
+        confirm.disabled = remaining > 0;
+        confirm.textContent = remaining ? `强行继续 (${remaining}s)` : '强行继续';
+        if (!remaining) clearInterval(timer);
+    };
+    timer = setInterval(updateCountdown, 250);
+    updateCountdown();
 }
 
 function handleManualUpdateConfirmation(data) {

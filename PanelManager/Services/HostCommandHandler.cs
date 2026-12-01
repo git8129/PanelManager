@@ -15,6 +15,7 @@ using System.Net.Http;
 using System.Text.Json;
 using NAudio.CoreAudioApi;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 #if WINDOWS
 using Windows.Media.Control;
@@ -28,7 +29,9 @@ namespace PanelManager.Services
     /// </summary>
 public static class HostCommandHandler
 {
-        private static readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _manualUpdateBootConfirmations = new();
+        private sealed record ManualUpdateConfirmation(TaskCompletionSource<bool> Completion, long StartedAt, int DelaySeconds);
+        private static readonly ConcurrentDictionary<string, ManualUpdateConfirmation> _manualUpdateConfirmations = new();
+        private static readonly SemaphoreSlim _filePickerGate = new(1, 1);
 
         public static void Register(
             MessageBridge bridge,
@@ -1158,9 +1161,14 @@ public static class HostCommandHandler
                     return msg.Fail(ErrorCode.InvalidParams, "Missing requestId");
                 }
 
-                if (_manualUpdateBootConfirmations.TryRemove(data.RequestId, out var tcs))
+                if (data.Continue && _manualUpdateConfirmations.TryGetValue(data.RequestId, out var pending)
+                    && Stopwatch.GetElapsedTime(pending.StartedAt).TotalSeconds < pending.DelaySeconds)
                 {
-                    tcs.TrySetResult(data.Continue);
+                    return msg.Fail(ErrorCode.Busy, "请等待倒计时结束");
+                }
+                if (_manualUpdateConfirmations.TryRemove(data.RequestId, out var confirmation))
+                {
+                    confirmation.Completion.TrySetResult(data.Continue);
                     return msg.Ok(new { accepted = true });
                 }
 
@@ -1198,40 +1206,92 @@ public static class HostCommandHandler
 
         private static async Task<Message> PickFileAsync(Message msg, string title, List<string> extensions)
         {
-            // extensions 为空或包含通配符时，允许选择任意文件
-            bool any = extensions.Count == 0 || extensions.Any(e => e == "*" || e == ".*" || e == "*.*");
+            if (!_filePickerGate.Wait(0))
+                return msg.Fail(ErrorCode.Busy, "文件选择窗口已打开");
 
-            PickOptions options;
-            if (any)
+            try
             {
-                options = new PickOptions { PickerTitle = title };
+                var path = await MainThread.InvokeOnMainThreadAsync(() => PickWindowsFile(title, extensions));
+                return path is null
+                    ? msg.Ok(new { path = (string?)null, cancelled = true })
+                    : msg.Ok(new { path, name = Path.GetFileName(path) });
             }
-            else
+            finally
             {
-                var winExts = extensions.Select(e => e.StartsWith('.') ? e : "." + e).ToArray();
-                var macExts = extensions.Select(e => e.TrimStart('.')).ToArray();
-
-                var customFileType = new FilePickerFileType(
-                    new Dictionary<DevicePlatform, IEnumerable<string>>
-                    {
-                        { DevicePlatform.WinUI, winExts },
-                        { DevicePlatform.macOS, macExts },
-                    });
-
-                options = new PickOptions
-                {
-                    PickerTitle = title,
-                    FileTypes = customFileType
-                };
+                _filePickerGate.Release();
             }
-
-            var result = await FilePicker.Default.PickAsync(options);
-            if (result != null)
-            {
-                return msg.Ok(new { path = result.FullPath, name = result.FileName });
-            }
-            return msg.Ok(new { path = (string?)null, cancelled = true });
         }
+
+        private static unsafe string? PickWindowsFile(string title, List<string> extensions)
+        {
+            if (Microsoft.Maui.Controls.Application.Current?.Windows.FirstOrDefault()?.Handler?.PlatformView
+                is not Microsoft.UI.Xaml.Window window)
+            {
+                throw new InvalidOperationException("主窗口尚未就绪");
+            }
+
+            bool any = extensions.Count == 0 || extensions.Any(e => e is "*" or ".*" or "*.*");
+            string pattern = any ? "*.*" : string.Join(";", extensions.Select(e => "*." + e.TrimStart('.')));
+            string filter = $"{(any ? "所有文件" : pattern)}\0{pattern}\0\0";
+            var path = new char[32768];
+            fixed (char* file = path, filterPointer = filter, titlePointer = title)
+            {
+                var dialog = new OpenFileName
+                {
+                    Size = (uint)sizeof(OpenFileName),
+                    Owner = WinRT.Interop.WindowNative.GetWindowHandle(window),
+                    Filter = (IntPtr)filterPointer,
+                    FilterIndex = 1,
+                    File = (IntPtr)file,
+                    MaxFile = (uint)path.Length,
+                    Title = (IntPtr)titlePointer,
+                    // Explorer 样式；要求路径和文件存在；不改变上位机工作目录。
+                    Flags = 0x00080000 | 0x00000800 | 0x00001000 | 0x00000008
+                };
+
+                // MAUI 9 的旧 WinRT picker 无法在管理员模式下工作；桌面对话框支持两种启动模式。
+                if (GetOpenFileNameW(ref dialog)) return new string(file);
+                uint error = CommDlgExtendedError();
+                if (error != 0)
+                    throw new InvalidOperationException($"Windows 文件对话框错误 0x{error:X4}");
+                return null;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct OpenFileName
+        {
+            public uint Size;
+            public IntPtr Owner;
+            public IntPtr Instance;
+            public IntPtr Filter;
+            public IntPtr CustomFilter;
+            public uint MaxCustomFilter;
+            public uint FilterIndex;
+            public IntPtr File;
+            public uint MaxFile;
+            public IntPtr FileTitle;
+            public uint MaxFileTitle;
+            public IntPtr InitialDirectory;
+            public IntPtr Title;
+            public uint Flags;
+            public ushort FileOffset;
+            public ushort FileExtension;
+            public IntPtr DefaultExtension;
+            public IntPtr CustomData;
+            public IntPtr Hook;
+            public IntPtr TemplateName;
+            public IntPtr Reserved;
+            public uint ReservedFlags;
+            public uint FlagsEx;
+        }
+
+        [DllImport("comdlg32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetOpenFileNameW(ref OpenFileName dialog);
+
+        [DllImport("comdlg32.dll", ExactSpelling = true)]
+        private static extern uint CommDlgExtendedError();
 
         private static string? TryLoadTextFile(string path)
         {
@@ -1622,7 +1682,8 @@ public static class HostCommandHandler
                     if (!enterUpgradeConfirmed)
                     {
                         bridge.BroadcastEvent(Module.Update, "log", new { text = "[System] Serial port connected, waiting for user confirmation before rebooting device..." });
-                        if (!await RequestManualUpdateBootConfirmationAsync(bridge))
+                        if (!await RequestManualUpdateConfirmationAsync(bridge, "confirm_enter_upgrade",
+                            "设备即将重启到烧录模式。"))
                         {
                             throw new OperationCanceledException("用户取消进入烧录模式");
                         }
@@ -1739,6 +1800,8 @@ public static class HostCommandHandler
                     preserveUserData,
                     recoveryPath,
                     progress,
+                    (detail, force) => RequestManualUpdateConfirmationAsync(bridge,
+                        "confirm_device_compatibility", detail, force ? 5 : 0).GetAwaiter().GetResult(),
                     CancellationToken.None).ConfigureAwait(false);
                 bridge.BroadcastEvent(Module.Update, "log", new
                 {
@@ -1759,27 +1822,26 @@ public static class HostCommandHandler
             }
         }
 
-        private static async Task<bool> RequestManualUpdateBootConfirmationAsync(MessageBridge bridge)
+        private static async Task<bool> RequestManualUpdateConfirmationAsync(
+            MessageBridge bridge, string status, string message, int delaySeconds = 0)
         {
             var requestId = Guid.NewGuid().ToString("N");
             var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _manualUpdateBootConfirmations[requestId] = tcs;
+            _manualUpdateConfirmations[requestId] = new(tcs, Stopwatch.GetTimestamp(), delaySeconds);
 
-            bridge.BroadcastEvent(Module.Update, "event", new
+            try
             {
-                status = "confirm_enter_upgrade",
-                requestId,
-                message = "设备即将重启到烧录模式。确认后将先退出全屏并恢复主窗口，再继续发送重启指令。"
-            });
-
-            var completed = await Task.WhenAny(tcs.Task, Task.Delay(TimeSpan.FromMinutes(5)));
-            if (completed != tcs.Task)
+                bridge.BroadcastEvent(Module.Update, "event", new { status, requestId, message, delaySeconds });
+                return await tcs.Task.WaitAsync(TimeSpan.FromMinutes(5)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
             {
-                _manualUpdateBootConfirmations.TryRemove(requestId, out _);
                 return false;
             }
-
-            return await tcs.Task;
+            finally
+            {
+                _manualUpdateConfirmations.TryRemove(requestId, out _);
+            }
         }
 
         private static List<AppStartInfo> GetDesktopApps()

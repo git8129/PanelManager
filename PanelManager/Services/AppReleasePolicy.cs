@@ -16,7 +16,7 @@ internal static class AppReleasePolicy
         get
         {
             var version = typeof(AppReleasePolicy).Assembly.GetName().Version;
-            return version == null ? "1.1.5" : version.ToString(version.Revision > 0 ? 4 : 3);
+            return version == null ? "1.1.6" : version.ToString(version.Revision > 0 ? 4 : 3);
         }
     }
 
